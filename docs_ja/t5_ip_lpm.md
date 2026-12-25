@@ -7,11 +7,11 @@ Tutorial 4では、宛先IPv4アドレスの完全一致（exact match）によ�
 IPv4アドレスのプレフィックス長に基づくテーブル検索を行い、次の2点を確認する。
 
 1. 1つのLPMエントリが、複数の宛先IPv4アドレスに一致すること。
-2. 複数のエントリが一致した場合、プレフィックス長が最も長いエントリが選択されること。
+2. 宛先IPv4アドレスが属するプレフィックスに応じて、異なる出力ポートが選択されること。
 
 ## システム構成
 
-次の関係図に本実験のネットワーク構成を示す。P4Runtime Shellは、gRPC通信を介してP4スイッチs1の転送テーブルにエントリを登録する。
+次の関係図に本実験のネットワーク構成を示す。s1はP4スイッチ（BMv2）、s2～s4はL2スイッチとして動作する。P4Runtime Shellは、gRPC通信を介してs1の転送テーブルにエントリを登録する。
 
 ![図1：Tutorial 5のシステム構成](media/tutorial_5_システム構成図.png)
 
@@ -19,7 +19,7 @@ IPv4アドレスのプレフィックス長に基づくテーブル検索を行�
 
 ## LPMの概要
 
-LPM（Longest Prefix Match：最長プレフィックス一致）とは、宛先IPアドレスと転送テーブルに登録されたネットワークプレフィックスを比較し、一致するエントリのうちプレフィックス長が最も長いものを選択する方式である。
+LPM（Longest Prefix Match：最長プレフィックス一致）とは、宛先IPアドレスと転送テーブルに登録されたネットワークプレフィックスを比較し、一致するエントリのうちプレフィックス長が最も長いものを選択する方式である。本実験では、複数のエントリが同じ宛先に一致する場合は扱わず、1つの`/30`エントリによって複数の宛先を転送する動作を確認する。
 
 Tutorial 4で使用したexact matchは、宛先IPv4アドレスが登録されたアドレスと完全に一致する場合にエントリを選択する。一方、LPMでは、共通するネットワークプレフィックスを持つ複数のIPアドレスに対して、1つのエントリで同じ転送ルールを適用できる。
 
@@ -53,8 +53,6 @@ IPv4アドレスは32ビットで構成される。LPMでは、プレフィッ�
 
 したがって、4つの宛先IPv4アドレスは1つの`/30`エントリに一致する。
 
-`10.0.0.5`をプレフィックス長30ビットで照合する場合も、`10.0.0.4/30`の範囲に含まれる。転送テーブルには、末尾2ビットを0にした`10.0.0.4/30`を登録する。
-
 ## 実験環境
 
 Mininet上に1台のP4スイッチ（`s1`）、3台のL2スイッチ（`s2`～`s4`）、12台のホスト（`h1`～`h12`）を配置する。各ホストには、`10.0.0.1`から`10.0.0.12`までのIPv4アドレスを割り当てる。
@@ -65,38 +63,57 @@ s2～s4は、Linuxカーネルのブリッジ機能で動作するMACアドレ�
 
 ### トポロジーファイル（`custom_topo.py`）
 
-本実験で使用する`custom_topo.py`の主要部分を以下に示す。このファイルでは、スイッチとホストの配置、および各機器間の接続関係を定義する。
+`custom_topo.py`では、L2スイッチの動作と、スイッチ・ホスト間の接続関係を定義する。以下は理解に必要な部分を抜粋したものであり、ホストh2～h11の追加処理などは省略している。実験時には省略のない`custom_topo.py`を使用する。
 
 **プログラム｜トポロジーファイルの主要部分（抜粋）**
 
 ```python
-# スイッチの追加
-s1 = self.addSwitch('s1')
-s2 = self.addSwitch('s2', cls=LearningBridge)
-s3 = self.addSwitch('s3', cls=LearningBridge)
-s4 = self.addSwitch('s4', cls=LearningBridge)
+from mininet.node import Switch
+from mininet.topo import Topo
 
-# P4スイッチとL2スイッチの接続
-self.addLink(s1, s2, port1=1, port2=1)
-self.addLink(s1, s3, port1=2, port2=1)
-self.addLink(s1, s4, port1=3, port2=1)
+class LearningBridge(Switch):
+    def start(self, controllers):
+        self.cmd('ip link add name %s type bridge' % self.name)
+        for intf in self.intfList():
+            self.cmd('ip link set dev %s master %s' % (intf.name, self.name))
+            self.cmd('ip link set dev %s up' % intf.name)
+        self.cmd('ip link set dev %s up' % self.name)
 
-# ホストの追加と接続（一例）
-h1 = self.addHost('h1', ip='10.0.0.1')
-self.addLink(h1, s2, port1=0, port2=2)
+    def stop(self, deleteIntfs=True):
+        self.cmd('ip link del dev %s' % self.name)
+        super().stop(deleteIntfs=deleteIntfs)
 
-# h12はP4スイッチに直接接続
-h12 = self.addHost('h12', ip='10.0.0.12')
-self.addLink(h12, s1, port1=0, port2=4)
+class LpmL2Topo(Topo):
+    def build(self):
+        # スイッチの追加
+        s1 = self.addSwitch('s1')
+        s2 = self.addSwitch('s2', cls=LearningBridge)
+        s3 = self.addSwitch('s3', cls=LearningBridge)
+        s4 = self.addSwitch('s4', cls=LearningBridge)
+
+        # スイッチ間の接続
+        self.addLink(s1, s2, port1=1, port2=1)
+        self.addLink(s1, s3, port1=2, port2=1)
+        self.addLink(s1, s4, port1=3, port2=1)
+
+        # ホストの追加と接続（一例）
+        h1 = self.addHost('h1', ip='10.0.0.1')
+        self.addLink(h1, s2, port1=0, port2=2)
+
+        # h2～h11の追加と接続は省略
+        h12 = self.addHost('h12', ip='10.0.0.12')
+        self.addLink(h12, s1, port1=0, port2=4)
 
 topos = {'lpm_l2': lambda: LpmL2Topo()}
 ```
 
-`LpmL2Topo`は、Mininetが提供する`Topo`クラスを継承して定義したクラスである。`addSwitch()`でスイッチを追加し、`addHost()`でホストを追加する。また、`addLink()`で機器間の接続先とポート番号を指定する。
+`LearningBridge`は、Mininetの`Switch`クラスを継承して定義したL2スイッチ用のクラスである。`start()`ではLinuxブリッジを作成し、`intfList()`で取得した各インターフェースをブリッジに登録・有効化する。MACアドレス学習はLinuxブリッジが行い、`stop()`では作成したブリッジを削除する。
 
-`s1`にはP4スイッチ（BMv2）を使用し、`s2`～`s4`には`LearningBridge`クラスを指定する。`LearningBridge`はLinuxブリッジを作成し、MACアドレス学習に基づくL2転送を行う。
+次に、`LpmL2Topo`はMininetが提供する`Topo`クラスを継承したネットワーク構成用のクラスである。`build()`内で`addSwitch()`を使用してスイッチを追加する。s2～s4には`cls=LearningBridge`を指定し、先に定義したL2スイッチの動作を使用する。
 
-コードでは、ホストの接続例としてh1とh12を示している。ほかのホストも同様に個別に追加し、接続先を設定する。各ホストの具体的な接続関係は、後述の表に示す。
+続いて、`addLink()`でスイッチ間の接続先とポート番号を指定し、`addHost()`と`addLink()`で各ホストを追加・接続する。抜粋ではh1とh12を例示しているが、実際のファイルには残りのホストも定義されている。各ホストの接続関係は後述の表に示す。
+
+最後の`topos`は、`lpm_l2`という名前で`LpmL2Topo`を登録するための辞書である。Mininetの起動時に`--topo lpm_l2`を指定すると、この構成が使用される。
 
 ### P4スイッチとL2スイッチの接続
 
@@ -158,7 +175,7 @@ action forward(egressSpec_t port) {
 
 `standard_metadata.ingress_port`はパケットの受信ポート、`port`はテーブルエントリで指定された出力ポートを表す。両者が一致する場合は`mark_to_drop()`によってパケットを破棄し、一致しない場合は`standard_metadata.egress_spec`に出力ポートを設定して転送する。
 
-この処理により、P4スイッチs1が受信したパケットを同じポートから送り返すことを防ぎ、接続先のL2スイッチでMACアドレスが誤って学習されることを防止する。
+L2スイッチが宛先MACアドレスを未学習の場合、フレームを受信ポート以外へフラッディングするため、同じL2スイッチ内のホスト宛てのフレームもs1に届くことがある。ここでs1が受信ポートと同じポートへフレームを送り返すと、L2スイッチがそのフレームの送信元MACアドレスをs1側のポートに誤学習し、後続の通信が失敗するおそれがある。この折り返しを防ぐために、受信ポートと出力ポートが一致する場合の破棄処理を追加した。
 
 | ファイル | 用途 |
 | --- | --- |
@@ -310,7 +327,9 @@ action {
 
 ### STEP 04 L2スイッチを経由した転送を確認する
 
-Mininetのターミナルで、h1からh5（`10.0.0.5`）へpingを実行する。
+h1とh5は異なるL2スイッチに接続されている。h1からh5への要求パケットは**h1 → s2 → s1 → s3 → h5**の経路で転送され、応答パケットは**h5 → s3 → s1 → s2 → h1**の経路で戻る。s1では、要求パケットの宛先`10.0.0.5`が`10.0.0.4/30`に一致するためport2を選択し、応答パケットの宛先`10.0.0.1`には`10.0.0.0/30 → port1`を適用する。
+
+この通信を確認するため、Mininetのターミナルでh1からh5（`10.0.0.5`）へpingを実行する。
 
 **コマンドと出力例｜h1からh5への通信**
 
@@ -332,6 +351,8 @@ PING h5 (10.0.0.5) 56(84) bytes of data.
 最初の通信で、L2スイッチが宛先MACアドレスと出力ポートの対応をまだ学習していない場合を考える。h1から送信されたフレームはL2スイッチs2を経由してP4スイッチs1へ届く。s1では宛先IPv4アドレス`10.0.0.5`が`10.0.0.4/30`に一致するため、port2からL2スイッチs3へ転送される。s3がh5のMACアドレスを未学習の場合、受信ポート（`s3-eth1`）以外のポートへフレームをフラッディングする。このためh4～h7にフレームが届くが、宛先MACアドレスが一致するh5が受信して応答する。
 
 L2スイッチは、受信したフレームの**送信元MACアドレス**と受信ポートの対応を学習する。例えば、h5からの応答フレームを`s3-eth3`で受信したs3は、h5のMACアドレスが`s3-eth3`に接続されていることを学習する。
+
+なお、同じL2スイッチ内のホスト間でも、宛先MACアドレスが未学習の場合はフラッディングによりs1へフレームが届くことがある。s1が受信ポートからそのまま送り返すと、L2スイッチが送信元MACアドレスをs1側のポートに誤学習し、後続の通信が失敗する原因となる。そのため、前述の「使用するP4プログラムとファイル」で示した`forward`アクションに、受信ポートと出力ポートが同じ場合は`mark_to_drop()`で破棄する処理を追加している。この動作はSTEP 05のh1→h2の通信でも説明する。
 
 **宛先MACアドレスが学習済みの場合**
 
@@ -371,6 +392,8 @@ s1に届いたフレームは、宛先IPv4アドレス`10.0.0.2`が`10.0.0.0/30`
 **宛先MACアドレスが学習済みの場合**
 
 s2がh2のMACアドレスと`s2-eth3`の対応を学習した後は、h1からh2へのフレームを`s2-eth3`へ直接転送できる。この場合、通信経路は**h1 → s2 → h2**となり、P4スイッチs1を経由しない。h2からh1への応答も、s2がh1のMACアドレスを学習済みであれば、s2内で転送される。
+
+一方、STEP 04のh1からh5への通信は異なるL2スイッチ間の通信であるため、**h1 → s2 → s1 → s3 → h5**の経路となり、s1のLPM転送テーブルを使用する。
 
 ## 実験結果の整理
 
